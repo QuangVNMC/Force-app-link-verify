@@ -1,0 +1,5 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">Force App Link</string>
+    <string name="xposed_description">Treat every declared app link as verified, even without autoVerify</string>
+</resources>
