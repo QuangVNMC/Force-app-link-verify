@@ -16,6 +16,8 @@ import java.util.List;
 import java.util.Locale;
 import java.util.Map;
 import java.util.Set;
+import java.util.function.BiPredicate;
+import java.util.function.Function;
 import java.util.regex.Pattern;
 
 final class Approver {
@@ -122,6 +124,10 @@ final class Approver {
             if (packageName == null) {
                 return undeclared;
             }
+            if (AppLinkConfig.isDisabled(packageName, host)) {
+                // Fall through to Android's normal verification result.
+                return null;
+            }
             DeclaredHosts declared = declaredHostsFor(service, pkgSetting);
             if (declared == null || declared.size() == 0) {
                 return undeclared;
@@ -159,6 +165,10 @@ final class Approver {
                     || !isPlatformDomain(host)) {
                 return null;
             }
+            if (AppLinkConfig.isDisabledHost(host)) {
+                // Host-level exception: leave the original resolver result untouched.
+                return null;
+            }
             int userId = args.get(2) instanceof Integer ? (Integer) args.get(2) : -1;
             Object pkgLookup = args.get(3);
             List<ResolveInfo> candidates = new ArrayList<>();
@@ -173,6 +183,10 @@ final class Approver {
                 String packageName = info.activityInfo != null
                         ? info.activityInfo.packageName : null;
                 if (packageName == null) {
+                    continue;
+                }
+                if (AppLinkConfig.isDisabled(packageName, host)) {
+                    // Per-app exception: this package keeps Android's normal verification state.
                     continue;
                 }
                 if (!declaresHost(service, pkgLookup, packageName, host)) {
@@ -192,7 +206,6 @@ final class Approver {
                 return null;
             }
             List<ResolveInfo> originalList = null;
-            Integer originalLevel = null;
             if (original instanceof Pair) {
                 Object first = ((Pair<?, ?>) original).first;
                 if (first instanceof List) {
@@ -203,29 +216,13 @@ final class Approver {
                         }
                     }
                 }
-                Object second = ((Pair<?, ?>) original).second;
-                if (second instanceof Integer) {
-                    originalLevel = (Integer) second;
-                }
             }
-            boolean alreadyVerified = originalLevel != null
-                    && originalLevel >= APPROVAL_LEVEL_VERIFIED
-                    && originalList != null
-                    && !originalList.isEmpty();
-            if (alreadyVerified) {
-                return null;
-            }
-            List<ResolveInfo> result = new ArrayList<>();
-            if (originalList != null) {
-                for (ResolveInfo info : originalList) {
-                    if (containsComponent(candidates, info)
-                            && !containsComponent(result, info)) {
-                        result.add(info);
-                    }
-                }
-            }
+            String priorityPackage = AppLinkConfig.priorityPackageForHost(host);
+            List<ResolveInfo> result = mergeApprovedCandidates(originalList, candidates,
+                    info -> info.activityInfo != null ? info.activityInfo.packageName : null,
+                    Approver::sameComponent, priorityPackage);
             if (result.isEmpty()) {
-                result.addAll(candidates);
+                return null;
             }
             return new Pair<>(result, APPROVAL_LEVEL_VERIFIED);
         } catch (Throwable t) {
@@ -270,9 +267,22 @@ final class Approver {
         }
     }
 
-    private static final Map<Object, DeclaredHosts> HOST_CACHE = new IdentityHashMap<>();
+    private static final class HostCacheEntry {
+        final DeclaredHosts hosts;
+        final long versionCode;
+
+        HostCacheEntry(DeclaredHosts hosts, long versionCode) {
+            this.hosts = hosts;
+            this.versionCode = versionCode;
+        }
+    }
+
+    private static final Map<Object, HostCacheEntry> HOST_CACHE = new IdentityHashMap<>();
     private static final Object HOST_CACHE_LOCK = new Object();
     private static final int MAX_HOST_CACHE = 1024;
+    private static volatile Method versionCodeMethod;
+    private static volatile Class<?> versionCodeType;
+    private static final Object VERSION_METHOD_LOCK = new Object();
 
     private static final Map<Object, String> NAME_CACHE = new IdentityHashMap<>();
     private static final Object NAME_CACHE_LOCK = new Object();
@@ -354,15 +364,52 @@ final class Approver {
         }
     }
 
+    private static long packageVersionCode(Object pkg) {
+        if (pkg == null) {
+            return -1L;
+        }
+        try {
+            Class<?> type = pkg.getClass();
+            Method method = versionCodeMethod;
+            if (method == null || versionCodeType != type) {
+                synchronized (VERSION_METHOD_LOCK) {
+                    method = versionCodeMethod;
+                    if (method == null || versionCodeType != type) {
+                        method = findMethod(type, "getLongVersionCode");
+                        if (method == null) {
+                            method = findMethod(type, "getVersionCode");
+                        }
+                        if (method != null) {
+                            try {
+                                method.setAccessible(true);
+                            } catch (Throwable ignored) {
+                            }
+                        }
+                        versionCodeMethod = method;
+                        versionCodeType = type;
+                    }
+                }
+            }
+            if (method == null) {
+                return -1L;
+            }
+            Object value = method.invoke(pkg);
+            return value instanceof Number ? ((Number) value).longValue() : -1L;
+        } catch (Throwable ignored) {
+            return -1L;
+        }
+    }
+
     static DeclaredHosts declaredHostsFor(Object service, Object pkgSetting) {
         Object pkg = getPkg(pkgSetting);
         if (pkg == null) {
             return null;
         }
+        long versionCode = packageVersionCode(pkg);
         synchronized (HOST_CACHE_LOCK) {
-            DeclaredHosts cached = HOST_CACHE.get(pkg);
-            if (cached != null) {
-                return cached;
+            HostCacheEntry cached = HOST_CACHE.get(pkg);
+            if (cached != null && cached.versionCode == versionCode) {
+                return cached.hosts;
             }
         }
         DeclaredHosts built = buildDeclaredHosts(service, pkg);
@@ -370,7 +417,7 @@ final class Approver {
             if (HOST_CACHE.size() >= MAX_HOST_CACHE) {
                 HOST_CACHE.clear();
             }
-            HOST_CACHE.put(pkg, built);
+            HOST_CACHE.put(pkg, new HostCacheEntry(built, versionCode));
         }
         return built;
     }
@@ -765,6 +812,55 @@ final class Approver {
         if (type == float.class) return Float.class;
         if (type == double.class) return Double.class;
         return type;
+    }
+
+    /**
+     * Merges original approved entries and all valid declaring candidates, keeping Android's
+     * existing order first, then appending remaining candidates; the priority package (if any)
+     * is moved to the front while preserving relative order within each group.
+     */
+    static <T> List<T> mergeApprovedCandidates(List<T> originalList, List<T> candidates,
+            Function<T, String> packageOf, BiPredicate<T, T> sameItem,
+            String priorityPackage) {
+        List<T> result = new ArrayList<>();
+        if (originalList != null) {
+            for (T item : originalList) {
+                if (containsItem(candidates, item, sameItem)
+                        && !containsItem(result, item, sameItem)) {
+                    result.add(item);
+                }
+            }
+        }
+        for (T item : candidates) {
+            if (!containsItem(result, item, sameItem)) {
+                result.add(item);
+            }
+        }
+        if (priorityPackage != null && !result.isEmpty()) {
+            List<T> prioritized = new ArrayList<>(result.size());
+            for (T item : result) {
+                if (priorityPackage.equals(packageOf.apply(item))) {
+                    prioritized.add(item);
+                }
+            }
+            for (T item : result) {
+                if (!priorityPackage.equals(packageOf.apply(item))) {
+                    prioritized.add(item);
+                }
+            }
+            result = prioritized;
+        }
+        return result;
+    }
+
+    private static <T> boolean containsItem(List<T> list, T target,
+            BiPredicate<T, T> sameItem) {
+        for (T item : list) {
+            if (sameItem.test(item, target)) {
+                return true;
+            }
+        }
+        return false;
     }
 
     static boolean containsComponent(List<ResolveInfo> list, ResolveInfo info) {

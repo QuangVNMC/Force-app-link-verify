@@ -87,6 +87,7 @@ public final class ModernHook extends XposedModule {
                 }
                 if (hooks > 0) {
                     INSTALLED.set(true);
+                    AppLinkConfig.warmUp();
                 }
             } catch (Throwable ignored) {
             }

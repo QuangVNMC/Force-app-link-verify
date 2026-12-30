@@ -1,5 +1,16 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
     <string name="app_name">Force App Link</string>
+    <string name="settings_title">Force App Link</string>
     <string name="xposed_description">Treat every declared app link as verified, even without autoVerify</string>
+    <string name="search_hint">Search apps or link hosts</string>
+    <string name="show_system_apps">Show system apps</string>
+    <string name="show_priority_links">Show link need to priority</string>
+    <string name="enable">Enable</string>
+    <string name="priority">Priority</string>
+    <string name="expand_hosts">Expand hosts</string>
+    <string name="collapse_hosts">Collapse hosts</string>
+    <string name="state_enabled">Enabled</string>
+    <string name="state_disabled">Disabled</string>
+    <string name="state_partial">Partially enabled</string>
 </resources>
